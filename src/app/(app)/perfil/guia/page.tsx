@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode } from "react";
 import {
+  Gift,
   CalendarDays,
   Crown,
   Camera,
@@ -246,6 +247,18 @@ export default function GuiaPage() {
           </p>
           <p>
             Las fotos son <B>privadas</B>: solo las veis vosotros dos. Cada uno puede borrar las que ha subido él/ella.
+          </p>
+        </Section>
+
+        <Section icon={Gift} tint="var(--color-accent)" title="Ratta Wrapped">
+          <p>
+            Vuestro año juntos, como el Wrapped de Spotify: sale cada <B>diciembre</B> (os llega un aviso a los dos) y
+            la semana de cada aniversario. Entra desde Inicio o desde tu Perfil y dale a <B>Empezar</B> (lleva música:
+            el altavoz de arriba la quita).
+          </p>
+          <p>
+            Las pantallas pasan solas. <B>Desliza</B> o toca a la derecha para seguir y a la izquierda para volver;
+            mantén pulsado para pararlo. Al final podéis <B>compartir</B> el resumen como imagen.
           </p>
         </Section>
 

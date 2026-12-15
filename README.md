@@ -350,14 +350,25 @@ puntuales según se van usando:
   y series, comida… Se tachan al cumplirlos (con aviso a tu pareja), se
   filtran por categoría y «Hacerlo plan» abre el calendario con el título
   ya puesto. Migración `20261005100000_wishes.sql`.
-- **Ratta Wrapped 🎁** (`/wrapped`, desde Perfil): vuestro año de pareja
-  (de 6 de marzo a 6 de marzo) en pantallas tipo historias: días juntos,
-  mensajes y quién habla más, reacción favorita, Momentos y quién es más
-  puntual, planes y días 6, corazones, récord de Flappy, el Trono,
-  deseos, cartas y un recuerdo al azar. Todo se cuenta en la base de
-  datos (sin traer los mensajes). La semana de cada aniversario enseña el
-  año que acaba de terminar y sale un aviso en Inicio; el resto del año,
-  «vuestro año, hasta hoy». Lógica en `src/lib/wrapped/`, con tests.
+- **Ratta Wrapped 🎁** (`/wrapped`, desde Perfil e Inicio): vuestro año
+  juntos al estilo del de Spotify. Pantallas a pantalla completa, cada una
+  con su color y su fondo animado, que pasan solas con música (un loop de
+  pop suave que genera el propio móvil, sin descargar nada): se deslizan
+  con el dedo, se toca a la derecha o a la izquierda, y manteniendo
+  pulsado se para. Días juntos, mensajes, racha, hora punta (gráfica),
+  palabras y emojis del año, «¿Quién crees que…?» (ha escrito más, ha
+  dicho más «te quiero»), risas, vuestro primer mensaje, reacción
+  favorita, Momentos, planes y viajes, fotos, el año de Kofi, corazones,
+  uñas, preguntas del día, el Trono, Flappy, los **Premios Ratta** y
+  **vuestra personalidad de pareja**. Termina con un resumen que se
+  comparte como imagen (tamaño historia) y la playlist. Sale cada
+  **diciembre** (y sigue en enero) y la semana de cada aniversario; ese
+  día llega una **notificación** a los dos (`/api/wrapped`, una sola vez
+  por edición) y en Inicio sale un aviso. El resto del año es un adelanto.
+  Las cuentas del chat se hacen en la base de datos (`wrapped_chat_stats`),
+  sin traer los mensajes. Migración `20261010100000_wrapped.sql`; el aviso
+  se programa con `supabase/setup/wrapped_aviso.sql`. Lógica en
+  `src/lib/wrapped/`, con tests.
 - **Reto de las uñas 💅** (`/juegos/unas`): días sin morderse las uñas.
   Racha con llama, medallas (1 día … 1 año), «Me las he mordido» con
   cuántas veces (hoy, ayer o tocando cualquier día del calendario, que

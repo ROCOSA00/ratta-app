@@ -1,212 +1,398 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import Image from "next/image";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { RotateCcw, X } from "lucide-react";
+import { Volume2, VolumeX, X } from "lucide-react";
+import { SPOTIFY_PLAYLIST_ID } from "@/lib/couple";
 import type { Slide } from "@/lib/wrapped/slides";
+import { Soundtrack } from "@/lib/wrapped/soundtrack";
+import { shareCard } from "@/lib/wrapped/share-card";
+import { seenKey } from "@/lib/wrapped/seen";
+import { SlideView } from "./SlideView";
 
-const SLIDE_MS = 6500;
-const fmt = new Intl.NumberFormat("es-ES");
+const MUTED_KEY = "ratta:wrapped-muted";
 
-function reducedMotion(): boolean {
-  return (
-    document.documentElement.dataset.motion === "reduced" ||
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+/** Lo que dura cada pantalla (null = no pasa sola). */
+function durationOf(slide: Slide, answered: boolean): number | null {
+  switch (slide.kind) {
+    case "intro":
+    case "summary":
+      return null;
+    case "quiz":
+      return answered ? 7500 : null;
+    case "awards":
+      return 4500 + slide.awards.length * 700;
+    case "personality":
+      return 10000;
+    case "big":
+      return 7000;
+    default:
+      return 8000;
+  }
 }
 
-/** El número grande sube de 0 a su valor (salvo con animaciones quitadas). */
-function CountUp({ value }: { value: number }) {
-  const [shown, setShown] = useState(0);
-  useEffect(() => {
-    if (reducedMotion()) {
-      setShown(value);
-      return;
-    }
-    let frame = 0;
-    const start = performance.now();
-    const tick = (now: number) => {
-      const t = Math.min(1, (now - start) / 1200);
-      setShown(Math.round(value * (1 - Math.pow(1 - t, 3))));
-      if (t < 1) frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [value]);
-  return <>{fmt.format(shown)}</>;
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Modo privado o almacenamiento bloqueado: no pasa nada.
+  }
 }
 
 /**
- * Ratta Wrapped, como las historias de Instagram: cada pantalla dura unos
- * segundos; tocando a la derecha se pasa, a la izquierda se vuelve, y
- * manteniendo pulsado se para.
+ * Ratta Wrapped, al estilo del de Spotify: pantallas a pantalla completa
+ * que pasan solas, con música. Se desliza con el dedo, se toca a la
+ * derecha para seguir y a la izquierda para volver, y manteniendo pulsado
+ * se para.
  */
-export function WrappedStory({ slides }: { slides: Slide[] }) {
-  const [index, setIndex] = useState(0);
-  const [paused, setPaused] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
-  const pressedAt = useRef(0);
+export function WrappedStory({ slides, edition }: { slides: Slide[]; edition: string }) {
   const router = useRouter();
-  const slide = slides[index] ?? slides[0]!;
-  const last = index === slides.length - 1;
+  const [index, setIndex] = useState(0);
+  const [held, setHeld] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  const [drag, setDrag] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [sharing, setSharing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  // Solo se sabe en el navegador (en el servidor no hay audio).
+  const [canPlay, setCanPlay] = useState(false);
 
-  // Avance automático (se para en la última y mientras mantienes pulsado).
+  const indexRef = useRef(0);
+  const elapsed = useRef(0);
+  const fillRef = useRef<HTMLSpanElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const music = useRef<Soundtrack | null>(null);
+  const pointer = useRef<{ x: number; y: number; t: number; held: boolean; horizontal: boolean } | null>(null);
+  const holdTimer = useRef<number | null>(null);
+
+  const slide = slides[index] ?? slides[0]!;
+  const intro = slides.find((s) => s.kind === "intro");
+  const marqueeText = intro && intro.kind === "intro" ? `${intro.title} ✦ ${intro.couple}` : "Ratta Wrapped";
+  const answered = answers[slide.id] !== undefined;
+
   useEffect(() => {
-    setElapsed(0);
+    indexRef.current = index;
+    elapsed.current = 0;
   }, [index]);
+
+  // Ya lo habéis visto (para no volver a enseñar el aviso de Inicio), y si
+  // quitasteis el sonido la otra vez.
   useEffect(() => {
-    if (paused || last) return;
-    const step = 100;
-    const timer = window.setInterval(() => {
-      setElapsed((e) => {
-        if (e + step >= SLIDE_MS) {
-          setIndex((i) => Math.min(i + 1, slides.length - 1));
-          return 0;
-        }
-        return e + step;
-      });
-    }, step);
-    return () => window.clearInterval(timer);
-  }, [paused, last, slides.length, index]);
+    writeStorage(seenKey(edition), "1");
+    setMuted(readStorage(MUTED_KEY) === "1");
+    setCanPlay(Soundtrack.supported());
+  }, [edition]);
+
+  // La música se para al salir, y se calla con la app en segundo plano.
+  useEffect(() => {
+    const onVisibility = () => {
+      const isHidden = document.visibilityState === "hidden";
+      setHidden(isHidden);
+      if (isHidden) music.current?.suspend();
+      else music.current?.resume();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      music.current?.stop();
+      music.current = null;
+    };
+  }, []);
+
+  const go = useCallback(
+    (target: number) => {
+      const next = Math.max(0, Math.min(slides.length - 1, target));
+      if (next !== indexRef.current) setIndex(next);
+    },
+    [slides.length],
+  );
+
+  /** Primer toque: arranca la música (el navegador lo exige así). */
+  const begin = useCallback(() => {
+    if (!music.current && Soundtrack.supported()) {
+      music.current = new Soundtrack();
+      music.current.start(readStorage(MUTED_KEY) === "1");
+    }
+  }, []);
+
+  const forward = useCallback(
+    (fromTap: boolean) => {
+      const current = slides[indexRef.current];
+      if (!current) return;
+      if (current.kind === "intro") begin();
+      // Tocar en un quiz sin responder enseña la respuesta.
+      if (fromTap && current.kind === "quiz" && answers[current.id] === undefined) {
+        elapsed.current = 0;
+        setAnswers((a) => ({ ...a, [current.id]: "?" }));
+        return;
+      }
+      go(indexRef.current + 1);
+    },
+    [answers, begin, go, slides],
+  );
+
+  const back = useCallback(() => go(indexRef.current - 1), [go]);
+
+  const close = useCallback(() => {
+    music.current?.stop();
+    music.current = null;
+    router.push("/inicio");
+  }, [router]);
+
+  // Avance automático. La barra de progreso se mueve sin re-renderizar.
+  useEffect(() => {
+    const duration = durationOf(slide, answered);
+    const fill = fillRef.current;
+    if (duration === null) {
+      if (fill) fill.style.transform = `scaleX(${slide.kind === "summary" ? 1 : 0})`;
+      return;
+    }
+    if (held || dragging || hidden) return;
+    let last = performance.now();
+    let frame = requestAnimationFrame(function tick(now) {
+      elapsed.current += now - last;
+      last = now;
+      if (fill) fill.style.transform = `scaleX(${Math.min(1, elapsed.current / duration)})`;
+      if (elapsed.current >= duration) {
+        go(indexRef.current + 1);
+        return;
+      }
+      frame = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [slide, answered, held, dragging, hidden, go]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "ArrowRight") setIndex((i) => Math.min(i + 1, slides.length - 1));
-      if (e.key === "ArrowLeft") setIndex((i) => Math.max(i - 1, 0));
-      if (e.key === "Escape") router.push("/perfil");
+      if (e.key === "ArrowRight") forward(true);
+      if (e.key === "ArrowLeft") back();
+      if (e.key === "Escape") close();
+      if (e.key === " ") {
+        e.preventDefault();
+        setHeld((h) => !h);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [router, slides.length]);
+  }, [forward, back, close]);
 
-  function onPointerDown() {
-    pressedAt.current = Date.now();
-    setPaused(true);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  function clearHold() {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = null;
   }
 
-  function onPointerUp(e: React.PointerEvent) {
-    setPaused(false);
-    // Un toque corto navega; mantener pulsado solo pausaba.
-    if (Date.now() - pressedAt.current > 300) return;
-    const half = e.currentTarget.getBoundingClientRect().width / 3;
-    if (e.clientX - e.currentTarget.getBoundingClientRect().left < half) setIndex((i) => Math.max(i - 1, 0));
-    else setIndex((i) => Math.min(i + 1, slides.length - 1));
+  function onPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if ((e.target as HTMLElement).closest("[data-no-nav]")) return;
+    pointer.current = { x: e.clientX, y: e.clientY, t: performance.now(), held: false, horizontal: false };
+    clearHold();
+    holdTimer.current = window.setTimeout(() => {
+      if (pointer.current && !pointer.current.horizontal) {
+        pointer.current.held = true;
+        setHeld(true);
+      }
+    }, 220);
   }
 
-  const maxBar = Math.max(1, ...(slide.bars ?? []).map((b) => b.value));
+  function onPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const p = pointer.current;
+    if (!p) return;
+    const dx = e.clientX - p.x;
+    const dy = e.clientY - p.y;
+    if (!p.horizontal && !p.held && Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+      p.horizontal = true;
+      clearHold();
+      setDragging(true);
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    if (p.horizontal) {
+      const atEdge = (indexRef.current === 0 && dx > 0) || (indexRef.current === slides.length - 1 && dx < 0);
+      setDrag(atEdge ? dx * 0.25 : dx);
+    }
+  }
+
+  function endPointer(e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) {
+    const p = pointer.current;
+    pointer.current = null;
+    clearHold();
+    if (!p) return;
+    const width = stageRef.current?.clientWidth ?? window.innerWidth;
+    if (p.horizontal) {
+      const dx = e.clientX - p.x;
+      const fast = Math.abs(dx) / Math.max(1, performance.now() - p.t) > 0.5 && Math.abs(dx) > 30;
+      setDragging(false);
+      setDrag(0);
+      if (cancelled) return;
+      if (dx < -width * 0.18 || (fast && dx < 0)) forward(false);
+      else if (dx > width * 0.18 || (fast && dx > 0)) back();
+      return;
+    }
+    if (p.held) {
+      setHeld(false);
+      return;
+    }
+    if (cancelled) return;
+    if (e.clientX < width * 0.3) back();
+    else forward(true);
+  }
+
+  function toggleMute() {
+    const next = !muted;
+    setMuted(next);
+    writeStorage(MUTED_KEY, next ? "1" : "0");
+    if (music.current) music.current.setMuted(next);
+    else if (!next) begin();
+  }
+
+  const share = useCallback(async () => {
+    const summary = slides.find((s) => s.kind === "summary");
+    if (!summary || summary.kind !== "summary") return;
+    setSharing(true);
+    try {
+      const result = await shareCard(summary);
+      if (result === "downloaded") setToast("¡Imagen guardada! 📸");
+    } catch {
+      setToast("No se ha podido crear la imagen 😕");
+    } finally {
+      setSharing(false);
+    }
+  }, [slides]);
+
+  // Siempre el mismo objeto mientras no cambie nada: así, al arrastrar con
+  // el dedo, las pantallas no se vuelven a pintar en cada movimiento.
+  const slideId = slide.id;
+  const answer = answers[slideId];
+  const actions = useMemo(
+    () => ({
+      answer,
+      onAnswer: (choice: string) => {
+        elapsed.current = 0;
+        setAnswers((a) => ({ ...a, [slideId]: choice }));
+      },
+      onStart: () => {
+        begin();
+        go(1);
+      },
+      onReplay: () => {
+        setAnswers({});
+        go(0);
+      },
+      onClose: close,
+      onShare: () => void share(),
+      sharing,
+      playlistUrl: `https://open.spotify.com/playlist/${SPOTIFY_PLAYLIST_ID}`,
+    }),
+    [answer, slideId, begin, go, close, share, sharing],
+  );
+
+  const visible = [index - 1, index, index + 1].filter((i) => i >= 0 && i < slides.length);
+  const { fg } = slide.theme;
 
   return (
-    <div
-      role="dialog"
-      aria-label="Ratta Wrapped"
-      className="fixed inset-0 z-[80] flex select-none flex-col text-white transition-[background] duration-700"
-      style={{ background: `linear-gradient(160deg, ${slide.colors[0]}, ${slide.colors[1]})` }}
-    >
+    <div role="dialog" aria-label="Ratta Wrapped" className="fixed inset-0 z-[80] select-none overflow-hidden bg-black">
       <div
-        className="flex gap-1 px-3"
-        style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.75rem)" }}
-        aria-hidden
-      >
-        {slides.map((s, i) => (
-          <span key={s.id} className="h-1 flex-1 overflow-hidden rounded-full bg-white/30">
-            <span
-              className="block h-full rounded-full bg-white"
-              style={{ width: i < index ? "100%" : i === index ? (last ? "100%" : `${(elapsed / SLIDE_MS) * 100}%`) : "0%" }}
-            />
-          </span>
-        ))}
-      </div>
-
-      <div className="flex items-center justify-between px-4 pt-3">
-        <p className="text-xs font-bold uppercase tracking-[0.2em] opacity-90">Ratta Wrapped</p>
-        <button
-          type="button"
-          onClick={() => router.push("/perfil")}
-          aria-label="Cerrar"
-          className="relative z-10 flex h-9 w-9 items-center justify-center rounded-full bg-white/20"
-        >
-          <X size={18} />
-        </button>
-      </div>
-
-      <div
-        className="relative flex flex-1 touch-none flex-col items-center justify-center px-7 text-center"
+        ref={stageRef}
+        className="absolute inset-0 touch-none"
         onPointerDown={onPointerDown}
-        onPointerUp={onPointerUp}
-        onPointerCancel={() => setPaused(false)}
+        onPointerMove={onPointerMove}
+        onPointerUp={(e) => endPointer(e, false)}
+        onPointerCancel={(e) => endPointer(e, true)}
       >
-        <div key={slide.id} className="wrapped-in flex w-full max-w-sm flex-col items-center gap-3">
-          <span className="wrapped-emoji text-6xl">{slide.emoji}</span>
-          <p className="text-sm font-semibold uppercase tracking-wide opacity-90">{slide.kicker}</p>
-          <p
-            className={`font-black leading-tight drop-shadow-sm ${typeof slide.big === "number" ? "font-mono-nums text-6xl" : "text-4xl"}`}
-          >
-            {typeof slide.big === "number" ? <CountUp value={slide.big} /> : slide.big}
-          </p>
-          <p className="text-lg font-semibold opacity-95">{slide.unit}</p>
-
-          {slide.bars ? (
-            <div className="mt-3 flex w-full flex-col gap-2">
-              {slide.bars.map((bar) => (
-                <div key={bar.label} className="flex items-center gap-2 text-left text-sm font-semibold">
-                  <span className="w-20 truncate">{bar.label}</span>
-                  <span className="h-3 flex-1 overflow-hidden rounded-full bg-white/25">
-                    <span
-                      className="wrapped-bar block h-full rounded-full bg-white"
-                      style={{ width: `${Math.max(4, (bar.value / maxBar) * 100)}%` }}
-                    />
-                  </span>
-                  <span className="w-14 text-right font-mono-nums">{fmt.format(bar.value)}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {slide.photo ? (
-            <figure className="mt-3 w-full max-w-[260px] rotate-[-2deg] rounded-xl bg-white p-2 pb-3 text-[#1b1216] shadow-xl">
-              <Image
-                src={slide.photo.url}
-                alt=""
-                width={520}
-                height={520}
-                unoptimized
-                className="aspect-square w-full rounded-lg object-cover"
+        {visible.map((i) => {
+          const s = slides[i]!;
+          return (
+            <div
+              key={s.id}
+              className="absolute inset-0 will-change-transform"
+              style={{
+                transform: `translate3d(calc(${(i - index) * 100}% + ${drag}px), 0, 0)`,
+                transition: dragging ? "none" : "transform 460ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+            >
+              <SlideView
+                slide={s}
+                active={i === index}
+                marqueeText={marqueeText}
+                actions={actions}
               />
-              {slide.photo.caption ? (
-                <figcaption className="member-signature mt-2 text-lg leading-tight">{slide.photo.caption}</figcaption>
-              ) : null}
-            </figure>
-          ) : null}
-
-          {slide.lines.map((line) => (
-            <p key={line} className="text-sm font-medium opacity-95">
-              {line}
-            </p>
-          ))}
-
-          {last ? (
-            <div className="relative z-10 mt-6 flex gap-2" onPointerDown={(e) => e.stopPropagation()} onPointerUp={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                onClick={() => setIndex(0)}
-                className="flex items-center gap-1.5 rounded-full bg-white/20 px-4 py-2.5 text-sm font-semibold"
-              >
-                <RotateCcw size={15} />
-                Ver otra vez
-              </button>
-              <button
-                type="button"
-                onClick={() => router.push("/perfil")}
-                className="rounded-full bg-white px-5 py-2.5 text-sm font-bold"
-                style={{ color: slide.colors[0] }}
-              >
-                Cerrar
-              </button>
             </div>
-          ) : null}
+          );
+        })}
+      </div>
+
+      {/* Barras de progreso y botones, por encima de todo. */}
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 z-10 px-3 transition-colors duration-500"
+        style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.6rem)", color: fg }}
+      >
+        <div className="flex gap-[3px]" aria-hidden>
+          {slides.map((s, i) => (
+            <span key={s.id} className="h-[3px] flex-1 overflow-hidden rounded-full" style={{ background: `${fg}40` }}>
+              <span
+                // Se monta de nuevo al cambiar de pantalla: la barra que se
+                // movía a mano (sin React) vuelve a su sitio.
+                key={i === index ? "now" : i < index ? "done" : "next"}
+                ref={i === index ? fillRef : undefined}
+                className="block h-full w-full origin-left rounded-full"
+                style={{ background: fg, transform: `scaleX(${i < index ? 1 : 0})` }}
+              />
+            </span>
+          ))}
+        </div>
+        <div className="mt-3 flex items-center justify-between">
+          <p className="text-xs font-black uppercase tracking-[0.25em] opacity-90">
+            Ratta Wrapped
+            {held ? <span className="ml-2 normal-case tracking-normal opacity-80">· en pausa</span> : null}
+          </p>
+          <div className="pointer-events-auto flex gap-2" data-no-nav>
+            {canPlay ? (
+              <button
+                type="button"
+                onClick={toggleMute}
+                aria-label={muted ? "Poner música" : "Quitar música"}
+                className="flex h-9 w-9 items-center justify-center rounded-full"
+                style={{ background: `${fg}26` }}
+              >
+                {muted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={close}
+              aria-label="Cerrar"
+              className="flex h-9 w-9 items-center justify-center rounded-full"
+              style={{ background: `${fg}26` }}
+            >
+              <X size={18} />
+            </button>
+          </div>
         </div>
       </div>
+
+      {toast ? (
+        <p
+          role="status"
+          className="absolute inset-x-0 z-20 mx-auto w-max max-w-[90%] rounded-full bg-black/80 px-4 py-2 text-sm font-semibold text-white"
+          style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 1.5rem)" }}
+        >
+          {toast}
+        </p>
+      ) : null}
     </div>
   );
 }

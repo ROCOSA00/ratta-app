@@ -10,5 +10,5 @@ export default async function WrappedPage() {
       </p>
     );
   }
-  return <WrappedStory slides={wrapped.slides} />;
+  return <WrappedStory slides={wrapped.slides} edition={wrapped.period.edition} />;
 }
