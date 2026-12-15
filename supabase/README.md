@@ -20,6 +20,37 @@ Database > Connection string, no la anon key). Alternativa sin CLI:
 pegar el contenido de cada fichero, en orden, en el **SQL Editor** del
 panel de Supabase.
 
+## Ratta Wrapped al estilo Spotify — ⏳ pendiente
+
+`20261010100000_wrapped.sql`. Aplicar en el SQL Editor antes de publicar
+el código que la usa.
+
+- `wrapped_chat_stats(espacio, desde, hasta)`: las cuentas del chat para
+  el Wrapped (mensajes, fotos, «te quiero», risas y madrugadas de cada
+  uno, mensajes por hora, racha, día más intenso, palabras, emojis y el
+  primer mensaje). Se ejecuta con tus permisos: la RLS de `messages` se
+  aplica igual, y a quien no es del espacio le devuelve `null`.
+- `wrapped_announcements` + `wrapped_tick()`: el aviso «¡Ya está aquí
+  vuestro Ratta Wrapped!», una sola vez por espacio y edición («2026»,
+  «aniversario-1»…), de 10:00 a 22:59 de Madrid, en diciembre y enero y
+  la semana del aniversario. Usa la clave de Vault del Momento Ratta.
+
+**Después de publicar la app**, ejecutar una vez
+`setup/wrapped_aviso.sql` (programa `wrapped_tick()` cada hora). Si se
+hace antes, el aviso llegaría a una app sin `/api/wrapped` y se perdería.
+
+Validada en Postgres 16 local:
+
+| Caso | Resultado |
+|---|---|
+| Cuentas del chat (te quiero, risas, racha, palabras, emojis…) | correctas |
+| «Estaquiero» no cuenta como «te quiero» | correcto |
+| Pedir las de otro espacio | `null` |
+| Escribir en `wrapped_announcements` a mano | RLS lo rechaza |
+| `wrapped_tick()` sin la clave de Vault | no manda nada |
+| `wrapped_tick()` en diciembre, dos veces | un aviso por espacio, solo la primera |
+| Llamar a `wrapped_tick()` desde la app | permiso denegado |
+
 ## Fotos de un día del calendario — ✅ ya aplicada
 
 `20261009100000_day_photos.sql`. Aplicar en el SQL Editor antes de

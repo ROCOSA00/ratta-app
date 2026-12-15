@@ -20,7 +20,8 @@ import { getCapsules } from "@/lib/capsules/get-capsules";
 import { CapsuleHomeCard } from "@/components/features/CapsuleHomeCard";
 import { PetHomeCard } from "@/components/features/PetHomeCard";
 import { getPets } from "@/lib/pets/get-pet";
-import { wrappedPeriod, yearLabel } from "@/lib/wrapped/period";
+import { wrappedPeriod, wrappedTitle, yearLabel } from "@/lib/wrapped/period";
+import { WrappedTeaser } from "./WrappedTeaser";
 import { getPinnedNote } from "@/lib/notes/get-pinned-note";
 import { getPoopSummary } from "@/lib/poop/get-poop-summary";
 import { getLatestNudge } from "@/lib/nudges/get-latest-nudge";
@@ -172,22 +173,38 @@ export default async function InicioPage() {
       <div className="flex flex-col gap-4 pb-2">
         <MomentBanner moment={todayMoment} />
         {wrapped.complete ? (
-          // La semana del aniversario: el resumen del año que acaba de terminar.
-          <Link
-            href="/wrapped"
-            className="love-day relative mx-5 flex items-center gap-3 overflow-hidden rounded-2xl p-4 text-white"
-            style={{ backgroundImage: "var(--color-gradient)" }}
-          >
-            <span aria-hidden className="love-day-hearts" />
-            <span className="capsule-wiggle flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/20 text-2xl">
-              🎁
-            </span>
-            <div className="relative min-w-0 flex-1">
-              <p className="text-sm font-bold">¡Vuestro Ratta Wrapped está listo!</p>
-              <p className="mt-0.5 text-xs font-semibold opacity-95">Así fue {yearLabel(wrapped.year)} juntos</p>
-            </div>
-            <ChevronRight size={18} className="relative" />
-          </Link>
+          // Temporada de Wrapped: diciembre y enero (el del año) o la semana
+          // del aniversario (el del año de pareja).
+          <>
+            <Link
+              href="/wrapped"
+              className="love-day relative mx-5 flex items-center gap-3 overflow-hidden rounded-2xl p-4 text-white"
+              style={{ background: "linear-gradient(135deg, #140a2e, #7b2ff7 55%, #ff3f8e)" }}
+            >
+              <span aria-hidden className="love-day-hearts" />
+              <span className="capsule-wiggle flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/20 text-2xl">
+                🎁
+              </span>
+              <div className="relative min-w-0 flex-1">
+                <p className="text-sm font-bold">¡Ya está aquí vuestro {wrappedTitle(wrapped)}!</p>
+                <p className="mt-0.5 text-xs font-semibold opacity-95">
+                  {wrapped.kind === "anniversary"
+                    ? `Así fue ${yearLabel(wrapped.year)} juntos`
+                    : "Vuestro año juntos, con música y sorpresas 🎶"}
+                </p>
+              </div>
+              <ChevronRight size={18} className="relative" />
+            </Link>
+            <WrappedTeaser
+              edition={wrapped.edition}
+              title={wrappedTitle(wrapped)}
+              subtitle={
+                wrapped.kind === "anniversary"
+                  ? `¡Feliz aniversario! Así fue ${yearLabel(wrapped.year)} juntos. ¿Lo veis?`
+                  : `Vuestro ${wrapped.year} juntos ya tiene resumen: palabras, emojis, premios… ¿Os atrevéis?`
+              }
+            />
+          </>
         ) : null}
         <CapsuleHomeCard capsules={capsules} />
         {show("pet") ? <PetHomeCard pet={pets[0]} /> : null}

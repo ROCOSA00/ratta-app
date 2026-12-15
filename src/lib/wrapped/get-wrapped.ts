@@ -6,11 +6,18 @@ import { TOGETHER_SINCE } from "@/lib/couple";
 import { zonedInputToUTC } from "@/lib/format-date";
 import { REACTION_EMOJIS } from "@/lib/chat/types";
 import { LOVE_COLOR } from "@/lib/events/load";
-import { occurrenceDays, type Series } from "@/lib/events/recurrence";
+import { occurrenceDays, seriesStartDay, type Series } from "@/lib/events/recurrence";
+import { seriesLastDay, spanDaysInRange, spanLength } from "@/lib/events/span";
+import { nailStats } from "@/lib/nails/stats";
+import { PET_BUCKET } from "@/lib/pets/config";
 import { wrappedPeriod, type WrappedPeriod } from "./period";
-import { buildSlides, type Slide, type WrappedStats } from "./slides";
+import { buildSlides, type Slide } from "./slides";
+import { chatStatsFromRpc, emptyChatStats, sum, type NailsStats, type PetStats, type WrappedStats } from "./stats";
 
 type Supabase = Awaited<ReturnType<typeof createClient>>;
+
+/** Lo que duran los enlaces de las fotos (una hora da para verlo varias veces). */
+const PHOTO_URL_SECONDS = 60 * 60;
 
 /** Cuántas filas cumplen la consulta (lo cuenta la base de datos, sin traerlas). */
 async function count(query: PromiseLike<{ count: number | null }>): Promise<number> {
@@ -23,6 +30,69 @@ async function perPerson(ids: string[], counter: (id: string) => Promise<number>
   return Object.fromEntries(ids.map((id, i) => [id, values[i] ?? 0]));
 }
 
+const pickRandom = <T>(items: T[]): T | undefined => items[Math.floor(Math.random() * items.length)];
+
+async function signedUrl(supabase: Supabase, bucket: string, path: string | null | undefined): Promise<string | null> {
+  if (!path) return null;
+  const { data } = await supabase.storage.from(bucket).createSignedUrl(path, PHOTO_URL_SECONDS);
+  return data?.signedUrl ?? null;
+}
+
+type EventRow = Series & { title: string; color: string | null };
+type PetRow = { id: string; name: string; emoji: string; born_on: string; photo_path: string | null };
+
+/** El año de vuestra mascota (la primera que añadisteis). */
+async function collectPet(supabase: Supabase, spaceId: string, period: WrappedPeriod, pet: PetRow): Promise<PetStats> {
+  const [{ data: weightRows }, { data: photoRows }, events] = await Promise.all([
+    supabase.from("pet_weights").select("day, grams").eq("space_id", spaceId).eq("pet_id", pet.id)
+      .gte("day", period.from).lte("day", period.to).order("day"),
+    supabase.from("pet_photos").select("storage_path").eq("space_id", spaceId).eq("pet_id", pet.id)
+      .gte("taken_on", period.from).lte("taken_on", period.to),
+    count(
+      supabase.from("pet_events").select("id", { count: "exact", head: true }).eq("space_id", spaceId).eq("pet_id", pet.id)
+        .gte("day", period.from).lte("day", period.to),
+    ),
+  ]);
+  const weights = (weightRows ?? []) as { day: string; grams: number }[];
+  const photos = (photoRows ?? []) as { storage_path: string }[];
+  // Una foto suya de este año, o la de su ficha.
+  const photoUrl = await signedUrl(supabase, PET_BUCKET, pickRandom(photos)?.storage_path ?? pet.photo_path);
+  return {
+    name: pet.name,
+    emoji: pet.emoji,
+    bornOn: pet.born_on,
+    photoUrl,
+    photos: photos.length,
+    events,
+    firstGrams: weights[0]?.grams ?? null,
+    lastGrams: weights[weights.length - 1]?.grams ?? null,
+  };
+}
+
+/** El reto de las uñas (de quien lo haya empezado). */
+async function collectNails(
+  supabase: Supabase,
+  spaceId: string,
+  period: WrappedPeriod,
+  challenge: { user_id: string; started_on: string },
+): Promise<NailsStats | null> {
+  const start = challenge.started_on > period.from ? challenge.started_on : period.from;
+  if (start > period.to) return null;
+  const { data } = await supabase.from("nail_bites").select("day, count, reported_by").eq("space_id", spaceId)
+    .eq("user_id", challenge.user_id).gte("day", start).lte("day", period.to);
+  const bites = (data ?? []) as { day: string; count: number; reported_by: string | null }[];
+  const stats = nailStats(start, period.to, bites.map((b) => ({ day: b.day, count: b.count, note: null })));
+  return {
+    userId: challenge.user_id,
+    best: stats.best,
+    cleanDays: stats.cleanDays,
+    totalBites: stats.totalBites,
+    reportedByPartner: bites
+      .filter((b) => b.reported_by && b.reported_by !== challenge.user_id)
+      .reduce((total, b) => total + b.count, 0),
+  };
+}
+
 async function collect(supabase: Supabase, spaceId: string, ids: string[], period: WrappedPeriod): Promise<WrappedStats> {
   // El periodo en instantes: desde las 00:00 del primer día hasta las 00:00
   // del día siguiente al último (hora de Madrid).
@@ -30,11 +100,6 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
   const toIso = zonedInputToUTC(`${addDays(period.to, 1)}T00:00`).toISOString();
   const head = { count: "exact" as const, head: true };
 
-  const messagesOf = (id: string) =>
-    count(
-      supabase.from("messages").select("id", head).eq("space_id", spaceId).eq("sender_id", id)
-        .gte("created_at", fromIso).lt("created_at", toIso),
-    );
   const momentsOf = (id: string, onTime: boolean) => {
     let q = supabase.from("moment_photos").select("id", head).eq("space_id", spaceId).eq("user_id", id)
       .gte("day", period.from).lte("day", period.to);
@@ -48,8 +113,7 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
     );
 
   const [
-    messages,
-    chatPhotos,
+    { data: chatRaw },
     reactionCounts,
     moments,
     momentsOnTime,
@@ -60,12 +124,13 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
     { data: flappyRows },
     wishesDone,
     capsulesOpened,
+    eventPhotos,
+    dayPhotos,
+    { data: answerRows },
+    { data: petRows },
+    { data: challengeRows },
   ] = await Promise.all([
-    perPerson(ids, messagesOf),
-    count(
-      supabase.from("messages").select("id", head).eq("space_id", spaceId).not("image_path", "is", null)
-        .gte("created_at", fromIso).lt("created_at", toIso),
-    ),
+    supabase.rpc("wrapped_chat_stats", { p_space_id: spaceId, p_from: fromIso, p_to: toIso }),
     Promise.all(
       REACTION_EMOJIS.map((emoji) =>
         count(
@@ -77,7 +142,7 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
     perPerson(ids, (id) => momentsOf(id, false)),
     perPerson(ids, (id) => momentsOf(id, true)),
     perPerson(ids, tronoOf),
-    supabase.from("events").select("start_at, end_at, all_day, recurrence, recurrence_until, skipped_days, color")
+    supabase.from("events").select("title, start_at, end_at, all_day, recurrence, recurrence_until, skipped_days, color")
       .eq("space_id", spaceId).lt("start_at", toIso),
     supabase.from("memories").select("storage_path, caption").eq("space_id", spaceId)
       .gte("created_at", fromIso).lt("created_at", toIso),
@@ -93,16 +158,54 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
       supabase.from("capsules").select("id", head).eq("space_id", spaceId)
         .gte("opened_at", fromIso).lt("opened_at", toIso),
     ),
+    count(
+      supabase.from("event_photos").select("id", head).eq("space_id", spaceId)
+        .gte("created_at", fromIso).lt("created_at", toIso),
+    ),
+    count(
+      supabase.from("day_photos").select("id", head).eq("space_id", spaceId)
+        .gte("day", period.from).lte("day", period.to),
+    ),
+    // Las respuestas a la pregunta del día (la tuya siempre; la de tu
+    // pareja, solo en las que respondiste tú: así funciona su RLS).
+    supabase.from("question_answers").select("round_id, user_id, question_rounds!inner(space_id, round_date)")
+      .eq("question_rounds.space_id", spaceId)
+      .gte("question_rounds.round_date", period.from).lte("question_rounds.round_date", period.to),
+    supabase.from("pets").select("id, name, emoji, born_on, photo_path").eq("space_id", spaceId)
+      .order("created_at", { ascending: true }).limit(1),
+    supabase.from("nail_challenges").select("user_id, started_on").eq("space_id", spaceId)
+      .order("started_on", { ascending: true }).limit(1),
   ]);
 
-  // Planes: cada vez que tocaba alguno en el periodo (hasta hoy).
+  const chat = chatRaw ? chatStatsFromRpc(chatRaw, ids) : emptyChatStats(ids);
+
+  // Planes: cada vez que tocaba alguno en el periodo; los viajes, aparte.
   let plans = 0;
   let loveDays = 0;
-  for (const row of (series ?? []) as (Series & { color: string | null })[]) {
-    const times = occurrenceDays(row, period.from, period.to).length;
-    if (row.color === LOVE_COLOR) loveDays += times;
-    else plans += times;
+  const perMonth: Record<string, number> = {};
+  const trips = { count: 0, days: 0, longest: null as { title: string; days: number } | null };
+  for (const row of (series ?? []) as EventRow[]) {
+    const times = occurrenceDays(row, period.from, period.to);
+    if (row.color === LOVE_COLOR) {
+      loveDays += times.length;
+      continue;
+    }
+    plans += times.length;
+    for (const day of times) perMonth[day.slice(0, 7)] = (perMonth[day.slice(0, 7)] ?? 0) + 1;
+
+    const first = seriesStartDay(row);
+    const last = seriesLastDay(row);
+    if (last > first) {
+      const inside = spanDaysInRange(first, last, period.from, period.to).length;
+      if (inside > 0) {
+        trips.count += 1;
+        trips.days += inside;
+        const length = spanLength(first, last);
+        if (!trips.longest || length > trips.longest.days) trips.longest = { title: row.title, days: length };
+      }
+    }
   }
+  const [busiest] = Object.entries(perMonth).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 
   const hearts: Record<string, number> = Object.fromEntries(ids.map((id) => [id, 0]));
   for (const r of (heartRows ?? []) as { user_id: string; count: number }[]) {
@@ -113,37 +216,57 @@ async function collect(supabase: Supabase, spaceId: string, ids: string[], perio
     flappyBest[r.user_id] = Math.max(flappyBest[r.user_id] ?? 0, r.best);
   }
 
-  // Un recuerdo al azar del periodo para la última foto.
-  const memories = (memoryRows ?? []) as { storage_path: string; caption: string | null }[];
-  let memoryPhoto: WrappedStats["memoryPhoto"] = null;
-  const picked = memories[Math.floor(Math.random() * memories.length)];
-  if (picked) {
-    const { data: signed } = await supabase.storage.from("memories").createSignedUrl(picked.storage_path, 60 * 60);
-    if (signed?.signedUrl) memoryPhoto = { url: signed.signedUrl, caption: picked.caption };
+  // Preguntas del día que respondisteis los dos.
+  const answeredBy = new Map<string, Set<string>>();
+  for (const a of (answerRows ?? []) as { round_id: string; user_id: string }[]) {
+    const who = answeredBy.get(a.round_id) ?? new Set<string>();
+    who.add(a.user_id);
+    answeredBy.set(a.round_id, who);
   }
+  const questionsTogether = [...answeredBy.values()].filter((who) => who.size >= 2).length;
 
+  const memories = (memoryRows ?? []) as { storage_path: string; caption: string | null }[];
+  const picked = pickRandom(memories);
+  const pet = ((petRows ?? []) as PetRow[])[0];
+  const challenge = ((challengeRows ?? []) as { user_id: string; started_on: string }[])[0];
+
+  const [memoryUrl, petStats, nails] = await Promise.all([
+    signedUrl(supabase, "memories", picked?.storage_path),
+    pet ? collectPet(supabase, spaceId, period, pet) : Promise.resolve(null),
+    challenge ? collectNails(supabase, spaceId, period, challenge) : Promise.resolve(null),
+  ]);
+
+  const memoriesCount = memories.length;
   return {
     period,
+    days: daysBetween(period.from, period.to) + 1,
     daysTogether: daysBetween(TOGETHER_SINCE, period.to) + 1,
-    messages,
-    chatPhotos,
+    chat,
     reactions: Object.fromEntries(REACTION_EMOJIS.map((emoji, i) => [emoji, reactionCounts[i] ?? 0])),
     moments,
     momentsOnTime,
     plans,
     loveDays,
-    memories: memories.length,
+    busiestMonth: busiest ? { month: busiest[0], count: busiest[1] } : null,
+    trips,
+    memories: memoriesCount,
+    photos: sum(chat.photos) + sum(moments) + memoriesCount + eventPhotos + dayPhotos + (petStats?.photos ?? 0),
     hearts,
     flappyBest,
     trono,
     wishesDone,
     capsulesOpened,
-    memoryPhoto,
+    questionsTogether,
+    pet: petStats,
+    nails,
+    memoryPhoto: memoryUrl && picked ? { url: memoryUrl, caption: picked.caption } : null,
   };
 }
 
+export type Wrapped = { period: WrappedPeriod; slides: Slide[] };
+
 /** Las pantallas del Wrapped de vuestro espacio (o null si no hay espacio). */
-export async function getWrapped(): Promise<{ period: WrappedPeriod; slides: Slide[] } | null> {
+export async function getWrapped(): Promise<Wrapped | null> {
   const spaceId = await getCurrentSpaceId();
   if (!spaceId) return null;
 
